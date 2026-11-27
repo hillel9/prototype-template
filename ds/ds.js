@@ -4,11 +4,11 @@
    All behavior is event-delegated on `document`, so components
    added to the page later work with no init call.
 
-   Public API:   window.DS  { version, setTheme, getTheme, showToast, openModal, closeModal }
+   Public API:   window.DS  { version, setTheme, getTheme, showToast, openModal, closeModal, setProcessing }
    Custom events (bubble):
-     ds-change        select / tabs / segmented / switch / pagination   detail: { value, label }
+     ds-change        select / autocomplete / tabs / segmented / switch / pagination   detail: { value, label }
      ds-open          modal opened                                       detail: { id }
-     ds-close         modal closed                                       detail: { id, reason }
+     ds-close         modal closed                                       detail: { id, reason: 'button' or 'api' }
      ds-theme-change  fired on document                                  detail: { theme }
    Web component:  <ds-icon name="settings" size="16|24"></ds-icon>  (needs ds-icons.js)
    ============================================ */
@@ -253,11 +253,389 @@
     });
   });
 
+  /* ---------- autocomplete ----------
+     .ds-autocomplete > .ds-autocomplete-field (chips, input.ds-autocomplete-input, clear, chevron)
+                      + .ds-autocomplete-menu (button.ds-select-item[role=option] ..., .ds-autocomplete-empty)
+     Single value: picking fills the input. Multiple (.ds-autocomplete-multiple): picking toggles a
+     chip; the menu stays open. Typing filters options by label, unless the wrapper has
+     data-filter="none" (then the page fills the menu itself, listening to the input's `input` event).
+     Fires ds-change on the wrapper: single { value, label }, multiple { value: [..], label: 'a, b' }. */
+
+  var AC = '.ds-autocomplete';
+  var AC_OPEN = 'ds-autocomplete-open';
+  var acCount = 0;
+
+  function acParts(w) {
+    return {
+      field: w.querySelector('.ds-autocomplete-field'),
+      input: w.querySelector('.ds-autocomplete-input'),
+      menu: w.querySelector('.ds-autocomplete-menu'),
+      clear: w.querySelector('.ds-autocomplete-clear'),
+      more: w.querySelector('.ds-autocomplete-more')
+    };
+  }
+
+  function acMultiple(w) { return w.classList.contains('ds-autocomplete-multiple'); }
+
+  function acOptions(w, visibleOnly) {
+    var menu = w.querySelector('.ds-autocomplete-menu');
+    if (!menu) return [];
+    return toArray(menu.querySelectorAll('.ds-select-item[role="option"]')).filter(function (o) {
+      return !isDisabled(o) && (!visibleOnly || !o.hidden);
+    });
+  }
+
+  function acChips(w) {
+    return toArray(w.querySelectorAll('.ds-autocomplete-field > .ds-chip:not(.ds-autocomplete-more)'));
+  }
+
+  function acLabelOf(opt) { return textOf(opt.querySelector('.ds-select-item-label')); }
+
+  // give the input, menu and options the ids and ARIA a combobox needs (idempotent)
+  function acSetup(w) {
+    if (w._dsAc) return;
+    w._dsAc = true;
+    var p = acParts(w);
+    if (!p.input || !p.menu) return;
+    acCount += 1;
+    if (!p.menu.id) p.menu.id = 'ds-ac-menu-' + acCount;
+    p.menu.setAttribute('role', 'listbox');
+    if (acMultiple(w)) p.menu.setAttribute('aria-multiselectable', 'true');
+    p.input.setAttribute('role', 'combobox');
+    p.input.setAttribute('aria-autocomplete', 'list');
+    p.input.setAttribute('aria-controls', p.menu.id);
+    p.input.setAttribute('aria-expanded', 'false');
+    p.input.setAttribute('autocomplete', 'off');
+    acSyncSelected(w);
+  }
+
+  // multiple: options whose value has a chip are aria-selected
+  function acSyncSelected(w) {
+    if (!acMultiple(w)) return;
+    var values = acChips(w).map(function (c) { return c.getAttribute('data-value') || textOf(c); });
+    acOptions(w).forEach(function (o) {
+      var label = acLabelOf(o);
+      o.setAttribute('aria-selected', values.indexOf(valueOf(o, label)) >= 0 ? 'true' : 'false');
+    });
+  }
+
+  function acSetActive(w, opt) {
+    var p = acParts(w);
+    acOptions(w).forEach(function (o) { o.classList.remove('ds-autocomplete-active'); });
+    if (opt) {
+      acCount += 1;
+      if (!opt.id) opt.id = 'ds-ac-opt-' + acCount;
+      opt.classList.add('ds-autocomplete-active');
+      p.input.setAttribute('aria-activedescendant', opt.id);
+      opt.scrollIntoView({ block: 'nearest' });
+    } else {
+      p.input.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function acUpdateClear(w) {
+    var p = acParts(w);
+    if (!p.clear) return;
+    var hasValue = p.input.value !== '' || acChips(w).length > 0;
+    p.clear.hidden = !(hasValue && w.classList.contains(AC_OPEN));
+  }
+
+  function acFilter(w) {
+    var p = acParts(w);
+    if (!p.menu) return;
+    var q = p.input.value.trim().toLowerCase();
+    if (w.getAttribute('data-filter') !== 'none') {
+      acOptions(w).forEach(function (o) {
+        o.hidden = q !== '' && acLabelOf(o).toLowerCase().indexOf(q) < 0;
+      });
+    }
+    acSetActive(w, null);
+  }
+
+  function acOpen(w) {
+    var p = acParts(w);
+    if (!p.input || p.input.disabled || w.classList.contains(AC_OPEN)) return;
+    acSetup(w);
+    toArray(doc.querySelectorAll(AC + '.' + AC_OPEN)).forEach(function (o) { if (o !== w) acClose(o); });
+    w.classList.add(AC_OPEN);
+    p.input.setAttribute('aria-expanded', 'true');
+    acExpand(w);
+    // show every option when opening; typing narrows it down
+    if (w.getAttribute('data-filter') !== 'none') acOptions(w).forEach(function (o) { o.hidden = false; });
+    acUpdateClear(w);
+  }
+
+  function acClose(w) {
+    var p = acParts(w);
+    w.classList.remove(AC_OPEN);
+    if (p.input) p.input.setAttribute('aria-expanded', 'false');
+    acSetActive(w, null);
+    acUpdateClear(w);
+    if (acMultiple(w) && p.input) p.input.value = '';
+    acCollapse(w);
+  }
+
+  function acEmitMulti(w) {
+    var chips = acChips(w);
+    emit(w, 'ds-change', {
+      value: chips.map(function (c) { return c.getAttribute('data-value') || textOf(c); }),
+      label: chips.map(function (c) { return textOf(c); }).join(', ')
+    });
+  }
+
+  function acMakeChip(opt, label, value) {
+    var chip = doc.createElement('span');
+    chip.className = 'ds-chip';
+    chip.setAttribute('data-value', value);
+    var pic = opt.querySelector('.ds-autocomplete-picture');
+    if (pic) {
+      var img = doc.createElement('img');
+      img.className = 'ds-chip-picture';
+      img.src = pic.getAttribute('src');
+      img.alt = '';
+      chip.appendChild(img);
+    }
+    var content = doc.createElement('span');
+    content.className = 'ds-chip-content';
+    content.appendChild(doc.createTextNode(label));
+    var close = doc.createElement('button');
+    close.type = 'button';
+    close.className = 'ds-chip-close';
+    close.setAttribute('aria-label', 'Remove ' + label);
+    close.tabIndex = -1;
+    var icon = doc.createElement('ds-icon');
+    icon.setAttribute('name', 'close');
+    icon.setAttribute('size', '16');
+    close.appendChild(icon);
+    content.appendChild(close);
+    chip.appendChild(content);
+    return chip;
+  }
+
+  function acPick(w, opt) {
+    var p = acParts(w);
+    var label = acLabelOf(opt);
+    var value = valueOf(opt, label);
+    if (!acMultiple(w)) {
+      p.input.value = label;
+      acOptions(w).forEach(function (o) { o.setAttribute('aria-selected', o === opt ? 'true' : 'false'); });
+      acClose(w);
+      emit(w, 'ds-change', { value: value, label: label });
+      return;
+    }
+    var existing = acChips(w).filter(function (c) { return (c.getAttribute('data-value') || textOf(c)) === value; })[0];
+    if (existing) existing.remove();
+    else p.field.insertBefore(acMakeChip(opt, label, value), p.more || p.input);
+    acSyncSelected(w);
+    if (p.input.value !== '') {
+      // ready to type the next value: clear the text and show every option again
+      p.input.value = '';
+      acFilter(w);
+    }
+    acUpdateClear(w);
+    p.input.focus();
+    acEmitMulti(w);
+  }
+
+  function acRemoveChip(w, chip) {
+    chip.remove();
+    acSyncSelected(w);
+    acUpdateClear(w);
+    acCollapse(w);
+    acEmitMulti(w);
+  }
+
+  function acClear(w) {
+    var p = acParts(w);
+    p.input.value = '';
+    if (acMultiple(w)) {
+      acChips(w).forEach(function (c) { c.remove(); });
+      acSyncSelected(w);
+      acEmitMulti(w);
+    } else {
+      acOptions(w).forEach(function (o) { o.setAttribute('aria-selected', 'false'); });
+      emit(w, 'ds-change', { value: '', label: '' });
+    }
+    acFilter(w);
+    acUpdateClear(w);
+    p.input.focus();
+  }
+
+  // While in use the field wraps and shows every chip.
+  function acExpand(w) {
+    acChips(w).forEach(function (c) { c.classList.remove('ds-autocomplete-chip-hidden'); });
+    var more = acParts(w).more;
+    if (more) more.classList.remove('ds-autocomplete-more-shown');
+  }
+
+  // Not in use: one row; chips that don't fit are hidden behind a "+N" counter with a hint listing them.
+  function acCollapse(w) {
+    if (!acMultiple(w) || w.classList.contains(AC_OPEN)) return;
+    var p = acParts(w);
+    var chips = acChips(w);
+    acExpand(w);
+    if (!p.field || !chips.length || !isVisible(p.field)) return;
+    var more = p.more;
+    if (!more) {
+      more = doc.createElement('span');
+      more.className = 'ds-chip ds-autocomplete-more ds-tooltip-trigger';
+      more.innerHTML = '<span class="ds-chip-content"></span>' +
+        '<div class="ds-tooltip ds-tooltip-top"><div class="ds-tooltip-body"></div>' +
+        '<div class="ds-tooltip-arrow"><svg width="14" height="9" viewBox="0 0 14 9" fill="none"><path d="M0 0L5.4 7Q7 9 8.6 7L14 0Z" fill="currentColor"/></svg></div></div>';
+      p.field.insertBefore(more, p.input);
+    }
+    // room on the first row = field width minus the input's minimum and the icons on the right
+    var fieldBox = p.field.getBoundingClientRect();
+    var styles = getComputedStyle(p.field);
+    var gap = parseFloat(styles.columnGap) || 0;
+    var limit = fieldBox.right - parseFloat(styles.paddingRight) - parseFloat(styles.borderRightWidth);
+    toArray(p.field.children).forEach(function (el) {
+      if (el.matches('.ds-autocomplete-clear, .ds-autocomplete-chevron') && !el.hidden) limit -= el.getBoundingClientRect().width + gap;
+    });
+    limit -= (parseFloat(getComputedStyle(p.input).minWidth) || 0) + gap;
+    // measure the counter at its widest likely size, then keep as many chips as fit before it
+    more.querySelector('.ds-chip-content').textContent = '+' + chips.length;
+    more.classList.add('ds-autocomplete-more-shown');
+    var counterRoom = more.getBoundingClientRect().width + gap;
+    var hidden = [];
+    if (chips[chips.length - 1].getBoundingClientRect().right > limit) {
+      var keep = 0;
+      while (keep < chips.length && chips[keep].getBoundingClientRect().right <= limit - counterRoom) keep += 1;
+      hidden = chips.slice(keep);
+    }
+    hidden.forEach(function (c) { c.classList.add('ds-autocomplete-chip-hidden'); });
+    if (!hidden.length) { more.classList.remove('ds-autocomplete-more-shown'); return; }
+    more.querySelector('.ds-chip-content').textContent = '+' + hidden.length;
+    more.querySelector('.ds-tooltip-body').textContent = hidden.map(function (c) { return textOf(c); }).join('\n');
+    more.setAttribute('aria-label', hidden.length + ' more: ' + hidden.map(function (c) { return textOf(c); }).join(', '));
+  }
+
+  function acCollapseAll() {
+    toArray(doc.querySelectorAll(AC + '.ds-autocomplete-multiple')).forEach(function (w) { acSetup(w); acCollapse(w); });
+  }
+
+  // collapse existing ones when the page is ready, new ones as they are added, and all on resize
+  if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', acCollapseAll);
+  else setTimeout(acCollapseAll, 0);
+  doc.addEventListener('ds-icons-ready', acCollapseAll);
+  var acResizeQueued = false;
+  window.addEventListener('resize', function () {
+    if (acResizeQueued) return;
+    acResizeQueued = true;
+    requestAnimationFrame(function () { acResizeQueued = false; acCollapseAll(); });
+  });
+  if (window.MutationObserver) {
+    new MutationObserver(function (records) {
+      var found = false;
+      records.forEach(function (r) {
+        toArray(r.addedNodes).forEach(function (n) {
+          if (n.nodeType === 1 && (n.matches(AC) || n.querySelector(AC))) found = true;
+        });
+      });
+      if (found) acCollapseAll();
+    }).observe(doc.documentElement, { childList: true, subtree: true });
+  }
+
+  doc.addEventListener('focusin', function (e) {
+    var input = e.target;
+    if (input.matches && input.matches('.ds-autocomplete-input')) acOpen(input.closest(AC));
+  });
+
+  doc.addEventListener('mousedown', function (e) {
+    var t = e.target;
+    if (!t.closest) return;
+    var w = t.closest(AC);
+    // keep focus in the input when using the menu, chips or icons
+    if (w && !t.matches('.ds-autocomplete-input') && t.closest('.ds-autocomplete-field, .ds-autocomplete-menu')) {
+      if (!t.closest('.ds-autocomplete-retry')) e.preventDefault();
+    }
+  });
+
+  doc.addEventListener('click', function (e) {
+    var t = e.target;
+    if (!t.closest) return;
+    var w = t.closest(AC);
+    // close other open autocompletes
+    toArray(doc.querySelectorAll(AC + '.' + AC_OPEN)).forEach(function (o) { if (o !== w) acClose(o); });
+    if (!w) return;
+    var p = acParts(w);
+    if (!p.input || p.input.disabled) return;
+
+    var chipClose = t.closest('.ds-chip-close');
+    if (chipClose && p.field.contains(chipClose)) { acRemoveChip(w, chipClose.closest('.ds-chip')); return; }
+    if (t.closest('.ds-autocomplete-clear')) { acClear(w); return; }
+
+    var opt = t.closest('.ds-autocomplete-menu .ds-select-item[role="option"]');
+    if (opt) { if (!isDisabled(opt)) acPick(w, opt); return; }
+
+    if (t.closest('.ds-autocomplete-chevron')) {
+      if (w.classList.contains(AC_OPEN)) acClose(w);
+      else { acOpen(w); p.input.focus(); }
+      return;
+    }
+    if (t.closest('.ds-autocomplete-field')) {
+      p.input.focus();
+      acOpen(w);
+    }
+  });
+
+  doc.addEventListener('input', function (e) {
+    var input = e.target;
+    if (!input.matches || !input.matches('.ds-autocomplete-input')) return;
+    var w = input.closest(AC);
+    acOpen(w);
+    acFilter(w);
+    acUpdateClear(w);
+  });
+
+  doc.addEventListener('keydown', function (e) {
+    var input = e.target;
+    if (!input.matches || !input.matches('.ds-autocomplete-input')) return;
+    var w = input.closest(AC);
+    var key = e.key;
+    var open = w.classList.contains(AC_OPEN);
+
+    if (key === 'Escape') {
+      if (open) {
+        acClose(w);
+        e.preventDefault(); // used here, so an enclosing modal ignores it
+      }
+      return;
+    }
+    if (key === 'ArrowDown' || key === 'ArrowUp' || ((key === 'Home' || key === 'End') && open)) {
+      e.preventDefault();
+      if (!open) acOpen(w);
+      var items = acOptions(w, true);
+      if (!items.length) return;
+      var i = items.indexOf(w.querySelector('.ds-autocomplete-active'));
+      if (i < 0) i = key === 'ArrowUp' ? 0 : -1;
+      acSetActive(w, items[stepIndex(key, i, items.length)]);
+      return;
+    }
+    if (key === 'Enter' && open) {
+      var active = w.querySelector('.ds-autocomplete-active');
+      if (active) { e.preventDefault(); acPick(w, active); }
+      return;
+    }
+    if (key === 'Backspace' && acMultiple(w) && input.value === '' && input.selectionStart === 0) {
+      var chips = acChips(w);
+      if (chips.length) { e.preventDefault(); acRemoveChip(w, chips[chips.length - 1]); }
+    }
+  });
+
+  doc.addEventListener('focusout', function (e) {
+    var input = e.target;
+    if (!input.matches || !input.matches('.ds-autocomplete-input')) return;
+    var w = input.closest(AC);
+    if (!e.relatedTarget || !w.contains(e.relatedTarget)) acClose(w);
+  });
+
   /* ---------- tabs + segmented control (same pattern) ---------- */
 
   var GROUPS = [
     { item: '.ds-tab[role="tab"]',                   list: '[role="tablist"]',   attr: 'aria-selected' },
-    { item: '.ds-segmented-item[role="radio"]',      list: '[role="radiogroup"]', attr: 'aria-checked' }
+    // segmented buttons; .ds-segmented-item is the old name, kept so older prototypes keep working
+    { item: '.ds-segmented-item[role="radio"], .ds-segmented-button[role="radio"]', list: '[role="radiogroup"]', attr: 'aria-checked' }
   ];
 
   function selectInGroup(cfg, item, focus) {
@@ -293,18 +671,26 @@
     });
   });
 
-  /* ---------- switch ---------- */
+  /* ---------- switch ----------
+     button.ds-switch-track[role=switch][aria-checked] > span.ds-switch-thumb (KEP UI: track, thumb, checked).
+     The old ds-switch-handle and ds-switch-on / ds-switch-off classes still work; ds.js updates on/off only on
+     markup that already has them. */
 
   function setSwitch(btn, on) {
-    btn.classList.toggle('ds-switch-on', on);
-    btn.classList.toggle('ds-switch-off', !on);
     btn.setAttribute('aria-checked', String(on));
+    // old markup carries ds-switch-on / ds-switch-off: keep it in step, but never add them to new markup
+    if (btn.classList.contains('ds-switch-on') || btn.classList.contains('ds-switch-off')) {
+      btn.classList.toggle('ds-switch-on', on);
+      btn.classList.toggle('ds-switch-off', !on);
+    }
   }
 
   doc.addEventListener('click', function (e) {
     var btn = e.target.closest && e.target.closest('.ds-switch-track[role="switch"]');
-    if (!btn || btn.disabled) return;
-    var on = !btn.classList.contains('ds-switch-on');
+    if (!btn || isDisabled(btn)) return;
+    // state = aria-checked (KEP "checked"); older markup may only have the ds-switch-on class
+    var was = btn.hasAttribute('aria-checked') ? btn.getAttribute('aria-checked') === 'true' : btn.classList.contains('ds-switch-on');
+    var on = !was;
     setSwitch(btn, on);
     var content = btn.closest('.ds-switch, .ds-select-item');
     var label = textOf(content && content.querySelector('.ds-switch-label, .ds-select-item-label'));
@@ -350,10 +736,11 @@
   });
 
   /* ---------- toast ----------
-     DS.showToast(element)   clone a .ds-ack-floating and show it fixed at the top (stays until dismissed)
+     DS.showToast(element)   clone a .ds-alert-floating and show it fixed at the top (stays until dismissed)
      DS.showToast({ type: 'info'|'error'|'success'|'warning', message, linkText, linkHref, duration })
                              build one from options; duration in ms (default 5000, 0 = stay)
-     Markup trigger: <div class="ds-ack ds-ack-floating ds-ack-info" data-ds-toast>…</div>  */
+     Markup trigger: <div class="ds-alert ds-alert-floating ds-alert-info" data-ds-toast>…</div>
+     (old ds-ack… class names are still accepted, for older prototypes)  */
 
   var toastTimer = null;
 
@@ -371,23 +758,23 @@
   function buildToast(opts) {
     var type = ['info', 'error', 'success', 'warning'].indexOf(opts.type) >= 0 ? opts.type : 'info';
     var toast = doc.createElement('div');
-    toast.className = 'ds-ack ds-ack-floating ds-ack-' + type;
+    toast.className = 'ds-alert ds-alert-floating ds-alert-' + type;
 
     var text = doc.createElement('span');
-    text.className = 'ds-ack-text';
+    text.className = 'ds-alert-text';
     text.textContent = opts.message || '';
     toast.appendChild(text);
 
     if (opts.linkText) {
       var link = doc.createElement('a');
-      link.className = 'ds-ack-link';
+      link.className = 'ds-alert-link';
       link.href = opts.linkHref || '#';
       link.textContent = opts.linkText;
       toast.appendChild(link);
     }
 
     var dismiss = doc.createElement('button');
-    dismiss.className = 'ds-ack-dismiss';
+    dismiss.className = 'ds-alert-dismiss';
     dismiss.setAttribute('aria-label', 'Dismiss');
     var x = doc.createElement('ds-icon');
     x.setAttribute('name', 'clear');
@@ -425,7 +812,7 @@
   doc.addEventListener('click', function (e) {
     var t = e.target;
     if (!t.closest) return;
-    var dismiss = t.closest('.ds-toast-active .ds-ack-dismiss');
+    var dismiss = t.closest('.ds-toast-active .ds-ack-dismiss, .ds-toast-active .ds-alert-dismiss');
     if (dismiss) {
       e.stopPropagation();
       dismissToast(dismiss.closest('.ds-toast-active'));
@@ -444,8 +831,10 @@
 
   /* ---------- modal ----------
      Open:   DS.openModal('my-modal')   or   <button data-ds-open="my-modal">
-     Close:  DS.closeModal()            or   any element with [data-ds-close] inside the modal
-             (the backdrop and the header close button already have it), or press Escape.
+     Close:  DS.closeModal()            or   any element with [data-ds-close] inside the dialog
+             (the Cancel button, or the optional corner X).
+     Modals are STATIC on purpose: they hold forms and tasks, so clicking the backdrop or
+     pressing Escape never closes them (the user would lose what they typed).
      Focus is trapped inside while open and returned to the opener on close. */
 
   var FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), ' +
@@ -513,8 +902,10 @@
     }
     var closer = t.closest('[data-ds-close]');
     if (closer) {
+      // the backdrop never closes a modal, even if older markup still has data-ds-close on it
+      if (closer.classList.contains('ds-modal-backdrop')) return;
       var modal = closer.closest('.ds-modal');
-      if (modal) closeModal(modal, closer.classList.contains('ds-modal-backdrop') ? 'backdrop' : 'button');
+      if (modal) closeModal(modal, 'button');
     }
   });
 
@@ -522,12 +913,8 @@
     var top = topModal();
     if (!top) return;
 
-    if (e.key === 'Escape') {
-      if (e.defaultPrevented) return; // an open select inside the modal used this Escape
-      e.preventDefault();
-      closeModal(top.el, 'escape');
-      return;
-    }
+    // Escape intentionally does nothing here. (An open select inside the modal still closes
+    // on Escape: that is handled in the select code above.)
 
     if (e.key === 'Tab') {
       var dialog = top.el.querySelector('.ds-modal-dialog') || top.el;
@@ -559,14 +946,243 @@
     (items[0] || dialog).focus();
   });
 
+  /* ---------- breadcrumbs ----------
+     nav.ds-breadcrumbs > ol.ds-breadcrumbs-ol > li.ds-breadcrumbs-li (.ds-breadcrumb-item)
+                                               + li.ds-breadcrumbs-separator (chevron) ...
+     Like KEP UI: when the trail is wider than the nav, the first item stays, the middle
+     items collapse into a "..." button (Show more) and as many of the last items as fit
+     stay. Clicking "..." shows every item (the trail then wraps). Refits on resize and
+     when items change. Opt out with data-collapse="none" on the nav. */
+  var BC = '.ds-breadcrumbs';
+  var BC_GEN = 'data-ds-generated';
+
+  function bcFit(nav) {
+    var ol = nav.querySelector('.ds-breadcrumbs-ol');
+    if (!ol) return;
+    // undo the last fit
+    toArray(ol.querySelectorAll('[' + BC_GEN + ']')).forEach(function (n) { n.remove(); });
+    toArray(ol.children).forEach(function (n) { n.hidden = false; });
+    if (nav.classList.contains('ds-breadcrumbs-expanded') || nav.getAttribute('data-collapse') === 'none') return;
+    nav.classList.add('ds-breadcrumbs-measuring'); // nothing shrinks while measuring
+    bcCollapse(nav, ol);
+    nav.classList.remove('ds-breadcrumbs-measuring');
+  }
+
+  function bcCollapse(nav, ol) {
+    if (ol.scrollWidth <= ol.clientWidth + 1) return;
+
+    var items = toArray(ol.children).filter(function (n) { return n.matches('.ds-breadcrumbs-li'); });
+    if (items.length < 3) return;
+
+    // "..." after the first item, with its own separator in front
+    var sepSrc = ol.querySelector('.ds-breadcrumbs-separator');
+    var sep = sepSrc ? sepSrc.cloneNode(true) : doc.createElement('li');
+    sep.setAttribute(BC_GEN, '');
+    if (!sepSrc) { sep.className = 'ds-breadcrumbs-separator'; sep.setAttribute('aria-hidden', 'true'); }
+    var li = doc.createElement('li');
+    li.className = 'ds-breadcrumbs-li';
+    li.setAttribute(BC_GEN, '');
+    var more = doc.createElement('button');
+    more.type = 'button';
+    more.className = 'ds-breadcrumb-item ds-breadcrumbs-truncated';
+    more.setAttribute('aria-label', nav.getAttribute('data-expand-text') || 'Show more');
+    more.textContent = '...';
+    li.appendChild(more);
+    items[0].after(sep, li);
+
+    // hide middle items (each with the separator before it) until the rest fits
+    for (var i = 1; i < items.length - 1 && ol.scrollWidth > ol.clientWidth + 1; i++) {
+      items[i].hidden = true;
+      var prev = items[i].previousElementSibling;
+      if (prev && prev.matches('.ds-breadcrumbs-separator')) prev.hidden = true;
+    }
+  }
+
+  function bcFitAll() {
+    toArray(doc.querySelectorAll(BC)).forEach(bcFit);
+  }
+
+  if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', bcFitAll);
+  else setTimeout(bcFitAll, 0);
+  doc.addEventListener('ds-icons-ready', bcFitAll);
+  if (doc.fonts && doc.fonts.ready) doc.fonts.ready.then(bcFitAll);
+  var bcResizeQueued = false;
+  window.addEventListener('resize', function () {
+    if (bcResizeQueued) return;
+    bcResizeQueued = true;
+    requestAnimationFrame(function () { bcResizeQueued = false; bcFitAll(); });
+  });
+  if (window.MutationObserver) {
+    new MutationObserver(function (records) {
+      var navs = [];
+      records.forEach(function (r) {
+        var changed = toArray(r.addedNodes).concat(toArray(r.removedNodes)).filter(function (n) {
+          return n.nodeType === 1 && !n.hasAttribute(BC_GEN);
+        });
+        if (!changed.length) return;
+        changed.forEach(function (n) {
+          if (n.isConnected && n.matches(BC)) navs.push(n);
+          else if (n.isConnected) toArray(n.querySelectorAll(BC)).forEach(function (x) { navs.push(x); });
+        });
+        // items added to or removed from an existing trail (not icons rendering inside it)
+        if (r.target.matches && r.target.matches('.ds-breadcrumbs-ol')) navs.push(r.target.closest(BC));
+      });
+      navs.filter(function (n, i) { return navs.indexOf(n) === i; }).forEach(bcFit);
+    }).observe(doc.documentElement, { childList: true, subtree: true });
+  }
+
+  // "..." shows every item and moves focus to the first one it revealed
+  doc.addEventListener('click', function (e) {
+    var more = e.target.closest ? e.target.closest('.ds-breadcrumbs-truncated') : null;
+    if (!more) return;
+    var nav = more.closest(BC);
+    var revealed = toArray(nav.querySelectorAll('.ds-breadcrumbs-li[hidden] .ds-breadcrumb-item'))[0];
+    nav.classList.add('ds-breadcrumbs-expanded');
+    bcFit(nav);
+    if (revealed && e.detail === 0) revealed.focus();
+  });
+
+  /* ---------- split button ----------
+     .ds-split-button > button.ds-split-button-action + button.ds-split-button-menu-toggle
+                      + div.ds-split-button-menu (button.ds-select-item[role=menuitem] ...)
+     Names follow KEP UI's SplitButton. The action button and the menu items are plain
+     buttons: the page listens for their click. ds.js only opens and closes the menu.
+     The menu can't open while the toggle is disabled or the action button is processing. */
+  var SB = '.ds-split-button';
+  var SB_OPEN = 'ds-split-button-open';
+
+  function sbParts(w) {
+    return {
+      action: w.querySelector('.ds-split-button-action'),
+      toggle: w.querySelector('.ds-split-button-menu-toggle'),
+      menu: w.querySelector('.ds-split-button-menu')
+    };
+  }
+
+  function sbItems(w) {
+    var menu = sbParts(w).menu;
+    if (!menu) return [];
+    return toArray(menu.querySelectorAll('[role="menuitem"]')).filter(function (el) {
+      return !isDisabled(el) && isVisible(el);
+    });
+  }
+
+  function sbClose(w, returnFocus) {
+    var toggle = sbParts(w).toggle;
+    w.classList.remove(SB_OPEN);
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', 'false');
+      if (returnFocus) toggle.focus();
+    }
+  }
+
+  function sbCloseAll(except) {
+    toArray(doc.querySelectorAll(SB + '.' + SB_OPEN)).forEach(function (w) {
+      if (w !== except) sbClose(w);
+    });
+  }
+
+  function sbOpen(w, focusItem) {
+    var p = sbParts(w);
+    if (!p.toggle || !p.menu || isDisabled(p.toggle)) return;
+    if (p.action && p.action.matches('.ds-btn-processing, [aria-busy="true"]')) return;
+    sbCloseAll(w);
+    w.classList.add(SB_OPEN);
+    p.toggle.setAttribute('aria-expanded', 'true');
+    if (focusItem) {
+      var items = sbItems(w);
+      var el = focusItem === 'last' ? items[items.length - 1] : items[0];
+      if (el) el.focus();
+    }
+  }
+
+  doc.addEventListener('click', function (e) {
+    var target = e.target;
+    if (!target.closest) return;
+    var w = target.closest(SB);
+    sbCloseAll(w);
+    if (!w) return;
+
+    if (target.closest('.ds-split-button-menu-toggle')) {
+      if (w.classList.contains(SB_OPEN)) sbClose(w);
+      else sbOpen(w, e.detail === 0 ? 'first' : null); // detail 0 = keyboard activation
+      return;
+    }
+    var item = target.closest('.ds-split-button-menu [role="menuitem"]');
+    if (item && !isDisabled(item)) sbClose(w, e.detail === 0);
+  });
+
+  doc.addEventListener('keydown', function (e) {
+    var key = e.key;
+    var w = e.target.closest ? e.target.closest(SB) : null;
+
+    if (key === 'Escape') {
+      if (e.defaultPrevented) return; // an open select already used it
+      var open = (w && w.classList.contains(SB_OPEN)) ? w : doc.querySelector(SB + '.' + SB_OPEN);
+      if (open) {
+        sbClose(open, true);
+        e.preventDefault(); // tells the modal handler this Escape was already used
+      }
+      return;
+    }
+    if (!w) return;
+
+    // ArrowDown / ArrowUp on either button opens the menu (like KEP)
+    if (e.target.matches('.ds-split-button-action, .ds-split-button-menu-toggle')) {
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        e.preventDefault();
+        sbOpen(w, key === 'ArrowUp' ? 'last' : 'first');
+      }
+      return;
+    }
+
+    if (!w.classList.contains(SB_OPEN)) return;
+    if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+      var items = sbItems(w);
+      if (!items.length) return;
+      e.preventDefault();
+      var i = items.indexOf(doc.activeElement);
+      if (i < 0) i = key === 'ArrowUp' ? 0 : -1;
+      items[stepIndex(key, i, items.length)].focus();
+    }
+  });
+
+  // Tabbing out of an open split button closes its menu
+  doc.addEventListener('focusout', function (e) {
+    var w = e.target.closest ? e.target.closest(SB + '.' + SB_OPEN) : null;
+    if (w && e.relatedTarget && !w.contains(e.relatedTarget)) sbClose(w);
+  });
+
+  /* ---------- button processing ----------
+     A .ds-btn with .ds-btn-processing or aria-busy="true" shows a spinner
+     (CSS). Block its clicks here too, so Enter/Space and page listeners
+     don't run while it works. Capture phase runs before the page's own. */
+  var PROCESSING = '.ds-btn.ds-btn-processing, .ds-btn[aria-busy="true"]';
+  doc.addEventListener('click', function (e) {
+    if (e.target.closest && e.target.closest(PROCESSING)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
+
+  function setProcessing(btn, on) {
+    if (typeof btn === 'string') btn = doc.getElementById(btn);
+    if (!btn) return;
+    on = on !== false;
+    btn.classList.toggle('ds-btn-processing', on);
+    if (on) btn.setAttribute('aria-busy', 'true');
+    else btn.removeAttribute('aria-busy');
+  }
+
   /* ---------- public API ---------- */
 
   window.DS = {
-    version: '1.0.0',
+    version: '1.3.0',
     setTheme: setTheme,
     getTheme: getTheme,
     showToast: showToast,
     openModal: openModal,
-    closeModal: closeModal
+    closeModal: closeModal,
+    setProcessing: setProcessing
   };
 })();
