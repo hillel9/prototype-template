@@ -27,6 +27,12 @@ Double-click `index.html`. It opens in your browser. No server needed.
 
 After that, every push to GitHub updates the live URL.
 
+## Reviewer comments
+
+Press **C** on any page to show comments, then **+ Comment** and click anything. Reviewers type their name; comments are saved to a shared Google Sheet, kept per prototype and per page state.
+
+Claude sets the prototype's name for comments on its first change. To update the comments app, tell Claude: **"update the comments app"**.
+
 ## Update the design system
 
 Tell Claude: **"update the DS to the latest version"**.
