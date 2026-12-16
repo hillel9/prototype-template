@@ -33,7 +33,9 @@ Match the user's words loosely ("KMS", "the kms team", "product", "PMs", "design
 - Tzurit Avraham: `tzurit-avraham`
 
 ### Genie
-- `esakal`
+- Eran Sakal: `esakal`
+- Tornike Meabde: `tokomeno-kaltura`
+- Stanislas Kogut: `diamond-darrell`
 
 To add or change a team, edit this list.
 
