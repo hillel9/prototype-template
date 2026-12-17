@@ -9,7 +9,7 @@ Invites every member of a named team as a collaborator on this repo's GitHub rep
 
 ## Teams
 
-Match the user's words loosely ("KMS", "the kms team", "product", "PMs", "design", "product design", "UX", "Genie"). If it's unclear which team they mean, ask. "Everyone" or "all teams" means every team below.
+Match the user's words loosely ("KMS", "the kms team", "product", "PMs", "design", "product design", "UX", "Genie", "Player", "Content Lab"). If it's unclear which team they mean, ask. "Everyone" or "all teams" means every team below.
 
 ### KMS
 - Tanya Libatter: `tanyaLibatter`
@@ -36,6 +36,12 @@ Match the user's words loosely ("KMS", "the kms team", "product", "PMs", "design
 - Eran Sakal: `esakal`
 - Tornike Meabde: `tokomeno-kaltura`
 - Stanislas Kogut: `diamond-darrell`
+
+### Player / Content Lab
+- Ravit Shalem: `ravitshalem`
+- Tzipi Maksev: `Tzipi-kaltura`
+- Roee Dean: `roeedean`
+- Lian Benjamin: `lianbenjamin`
 
 To add or change a team, edit this list.
 
